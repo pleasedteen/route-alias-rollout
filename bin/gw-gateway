@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# 网关进程启动脚本：以隔离模式运行，避免工作目录里的可疑模块被导入。
+# 用法: gw-gateway --gateway-id gw-a --db /path/gw-a.db --port 8091
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+exec python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); from gwpub.server_gw import main; sys.exit(main(sys.argv[2:]))' "$ROOT" "$@"

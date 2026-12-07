@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# 发布器 CLI：每次调用都是独立进程，靠 SQLite 持久化状态，可随时重启接手。
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+exec python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); from gwpub.cli_pub import main; sys.exit(main(sys.argv[2:]))' "$ROOT" "$@"
