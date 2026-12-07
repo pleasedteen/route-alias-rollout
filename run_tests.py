@@ -19,6 +19,7 @@ if __name__ == "__main__":
     for module in (
         "test_gateway_core",
         "test_publisher_flow",
+        "test_successor",
         "test_faults",
         "test_perf",
         "test_cli_e2e",

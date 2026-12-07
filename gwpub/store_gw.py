@@ -17,6 +17,19 @@
 
 ``scope_conflicts`` 增量维护发布作用域内的别名冲突，使切换前的冲突闸门也是
 常数次查询。热路径上每条操作实际处理的登记/派生记录数与总登记量无关。
+
+后继发布（排队接棒）
+==================
+网关最多同时持有**一个在途发布**（``release_id``）和**一个排队后继**
+（``next_release_id``，同样建立 ``rel_<id>`` 预备作用域）：
+
+* 前版收尾或回退前，后继只能预备：其新版别名冲突只记账、不拒绝登记，
+  登记仍按前版当前阶段（staged/limbo）校验；
+* 登记/改名/注销同时维护后继预备作用域与其冲突表，预备结果持续反映变更；
+* 前版在网关侧终结（finalize/rollback）的同一事务里，后继自动接棒成为
+  在途发布，``pre_scope`` 记为**接棒时实际生效的作用域**——后继回退即恢复
+  该网关接棒时的版本，已接受的登记变更全部保留；
+* 接棒后切换仍是 ``active_scope`` 指针翻转，常数行操作。
 """
 
 from __future__ import annotations
@@ -231,16 +244,37 @@ class GatewayStore:
         * 无发布：只有固定 active；
         * staged：active（发布前规则）+ 发布作用域（新版预演）；
         * limbo：发布作用域（当前生效=新版）+ 发布前作用域（回退依据），
-          此时 active_scope 恰好等于发布作用域，必须显式补上 pre_scope。
+          此时 active_scope 恰好等于发布作用域，必须显式补上 pre_scope；
+        * 排队后继：无论前版处于哪个阶段，后继的预备作用域都要同步维护，
+          使其预备结果（含冲突）持续反映登记变更。
         """
         active_scope = self._meta("active_scope")
         release_scope = self._meta("release_scope")
         pre_scope = self._meta("pre_scope")
+        next_scope = self._meta("next_release_scope")
         scopes = [active_scope]
         extra = release_scope if self._meta("phase") == "staged" else pre_scope
         if extra is not None and extra != active_scope and extra not in scopes:
             scopes.append(extra)
+        if next_scope is not None and next_scope not in scopes:
+            scopes.append(next_scope)
         return scopes
+
+    def _conflict_scopes(self) -> frozenset[str]:
+        """需要增量维护冲突表的预备作用域。
+
+        包括在途发布的 staged 作用域与排队后继的预备作用域：这些作用域尚未
+        生效，新版别名冲突只记账（决定切换资格），不拒绝登记变更。
+        """
+        scopes: set[str] = set()
+        if self._meta("phase") == "staged":
+            release_scope = self._meta("release_scope")
+            if release_scope is not None:
+                scopes.add(release_scope)
+        next_scope = self._meta("next_release_scope")
+        if next_scope is not None:
+            scopes.add(next_scope)
+        return frozenset(scopes)
 
     def _scope_alias(self, scope: str, name: str) -> str:
         return self._scope_ruleset(scope).apply(name)
@@ -283,8 +317,7 @@ class GatewayStore:
         if existing is not None:
             raise StoreError("NAME_TAKEN", f"登记名 {name} 已存在")
 
-        phase = self._meta("phase")
-        release_scope = self._meta("release_scope")
+        conflict_scopes = self._conflict_scopes()
         # 在每个待维护作用域内计算别名并做唯一性校验。
         scope_aliases: list[tuple[str, str]] = [
             (scope, self._scope_alias(scope, name)) for scope in self._write_scopes()
@@ -293,9 +326,10 @@ class GatewayStore:
             owner = self._alias_taken(scope, alias, exclude=None)
             if owner is None:
                 continue
-            if scope == release_scope and phase == "staged":
-                continue  # 预备期允许新版冲突，交由冲突表增量记账。
-            # active 作用域（任何阶段）以及 limbo 的发布前作用域都必须唯一。
+            if scope in conflict_scopes:
+                continue  # 预备期（含排队后继）允许新版冲突，交由冲突表增量记账。
+            # active 作用域（任何阶段）以及 limbo 的发布前作用域都必须唯一：
+            # 登记始终按在途前版的当前阶段校验，与后继预备无关。
             raise StoreError(
                 "ALIAS_CONFLICT",
                 f"别名 {alias} 已被登记 {owner} 占用（作用域 {scope}）",
@@ -313,8 +347,8 @@ class GatewayStore:
                 (scope, name, alias),
             )
             self.counters["write_rows"] += 1
-            if scope == release_scope and phase == "staged":
-                self._conflict_on_insert(release_scope, alias)
+            if scope in conflict_scopes:
+                self._conflict_on_insert(scope, alias)
         active_scope = self._meta("active_scope")
         self._event(
             "register",
@@ -339,8 +373,7 @@ class GatewayStore:
                 if clash is not None:
                     raise StoreError("NAME_TAKEN", f"登记名 {new_name} 已存在")
 
-                release_scope = self._meta("release_scope")
-                phase = self._meta("phase")
+                conflict_scopes = self._conflict_scopes()
                 write_scopes = self._write_scopes()
                 new_scope_aliases = [
                     (scope, self._scope_alias(scope, new_name))
@@ -350,14 +383,14 @@ class GatewayStore:
                     owner = self._alias_taken(scope, alias, exclude=old_name)
                     if owner is None:
                         continue
-                    if scope == release_scope and phase == "staged":
-                        continue  # 预备期允许新版冲突
+                    if scope in conflict_scopes:
+                        continue  # 预备期（含排队后继）允许新版冲突
                     raise StoreError(
                         "ALIAS_CONFLICT",
                         f"别名 {alias} 已被登记 {owner} 占用（作用域 {scope}）",
                     )
 
-                # 先删旧派生记录（含发布作用域冲突表维护），再按新名插入。
+                # 先删旧派生记录（含预备作用域冲突表维护），再按新名插入。
                 old_aliases = self.conn.execute(
                     "SELECT scope, alias FROM derived_aliases WHERE name=?",
                     (old_name,),
@@ -368,7 +401,7 @@ class GatewayStore:
                         (scope, old_name),
                     )
                     self.counters["write_rows"] += 1
-                    if scope == release_scope and phase == "staged":
+                    if scope in conflict_scopes:
                         self._conflict_on_delete(scope, old_alias)
 
                 self.conn.execute(
@@ -389,8 +422,8 @@ class GatewayStore:
                         (scope, new_name, alias),
                     )
                     self.counters["write_rows"] += 1
-                    if scope == release_scope and phase == "staged":
-                        self._conflict_on_insert(release_scope, alias)
+                    if scope in conflict_scopes:
+                        self._conflict_on_insert(scope, alias)
                 active_scope = self._meta("active_scope")
                 self._event(
                     "rename",
@@ -413,8 +446,7 @@ class GatewayStore:
                 self.counters["write_rows"] += 1
                 if row is None:
                     raise StoreError("NOT_FOUND", f"登记名 {name} 不存在")
-                release_scope = self._meta("release_scope")
-                phase = self._meta("phase")
+                conflict_scopes = self._conflict_scopes()
                 old_rows = self.conn.execute(
                     "SELECT scope, alias FROM derived_aliases WHERE name=?", (name,)
                 ).fetchall()
@@ -424,7 +456,7 @@ class GatewayStore:
                         (scope, name),
                     )
                     self.counters["write_rows"] += 1
-                    if scope == release_scope and phase == "staged":
+                    if scope in conflict_scopes:
                         self._conflict_on_delete(scope, alias)
                 self.conn.execute("DELETE FROM registrations WHERE name=?", (name,))
                 self.counters["write_rows"] += 1
@@ -490,6 +522,11 @@ class GatewayStore:
     def prepare(
         self, term: int, release_id: str, ruleset_id: str, payload: list[dict]
     ) -> dict:
+        """预备一个发布：当前槽空闲则作为在途发布，否则排为后继。
+
+        网关最多同时持有在途发布 ``release_id`` 与排队后继
+        ``next_release_id`` 各一；前版终结时后继在同一事务里自动接棒。
+        """
         with self.lock:
             max_term = int(self._meta("max_term", "0"))
             if term < max_term:
@@ -497,18 +534,27 @@ class GatewayStore:
                     "STALE_TERM",
                     f"term {term} 已过期，网关已接受 term {max_term}",
                 )
-            active_release = self._meta("release_id")
-            if active_release is not None and active_release != release_id:
-                raise StoreError(
-                    "STALE_RELEASE",
-                    f"网关正在处理发布 {active_release}，拒绝 {release_id}",
-                )
-            if active_release == release_id and self._meta("phase") in (
+            current = self._meta("release_id")
+            if current == release_id and self._meta("phase") in (
                 "staged",
                 "limbo",
             ):
                 # 同一发布的预备请求幂等重放（例如 ACK 丢失后重发）。
                 return self.status()
+            queued = self._meta("next_release_id")
+            if queued == release_id:
+                # 后继预备的幂等重放。
+                return self.status()
+            if current is None:
+                slot = "current"
+            elif queued is None:
+                slot = "next"
+            else:
+                raise StoreError(
+                    "QUEUE_FULL",
+                    f"网关在途发布 {current}、排队后继 {queued}，"
+                    f"没有空位预备 {release_id}",
+                )
 
             compiled = compile_rules(payload)
             if compiled.ruleset_id != ruleset_id:
@@ -521,7 +567,6 @@ class GatewayStore:
             try:
                 self._upsert_ruleset(ruleset_id, payload)
                 scope = f"rel_{release_id}"
-                pre_scope = self._meta("active_scope")
                 # 建立发布作用域并预演全部现有登记的新版别名（预备期一次性
                 # O(n) 工作，不属于受约束的热路径）。
                 self.conn.execute(
@@ -556,15 +601,21 @@ class GatewayStore:
                     " WHERE scope=? GROUP BY scope, alias HAVING COUNT(*) > 1",
                     (scope,),
                 )
-                self._set_meta("release_id", release_id)
-                self._set_meta("release_scope", scope)
-                self._set_meta("pre_scope", pre_scope)
-                self._set_meta("phase", "staged")
+                if slot == "current":
+                    pre_scope = self._meta("active_scope")
+                    self._set_meta("release_id", release_id)
+                    self._set_meta("release_scope", scope)
+                    self._set_meta("pre_scope", pre_scope)
+                    self._set_meta("phase", "staged")
+                else:
+                    # 排队后继：只预备，不改变生效规则，也不影响前版校验。
+                    self._set_meta("next_release_id", release_id)
+                    self._set_meta("next_release_scope", scope)
                 self._set_meta("term", str(term))
                 self._set_meta("max_term", str(max(term, max_term)))
                 self._event(
                     "prepare",
-                    f"release={release_id} ruleset={ruleset_id} "
+                    f"release={release_id} slot={slot} ruleset={ruleset_id} "
                     f"registrations={len(rows)}",
                 )
                 self.conn.execute("COMMIT")
@@ -584,6 +635,31 @@ class GatewayStore:
                 (ruleset_id, json.dumps(payload, ensure_ascii=False), _utcnow()),
             )
             self._ruleset_cache[ruleset_id] = compile_rules(payload)
+
+    def _promote_successor_locked(self) -> str | None:
+        """前版终结后，排队后继在同一事务里接棒成为在途发布。
+
+        ``pre_scope`` 记为接棒时实际生效的作用域：后继回退即恢复该网关
+        在接棒时刻的版本（各网关可以不同），登记变更全部保留。接棒后后继
+        仍处于 staged，是否切换由发布器按批次闸门决定。
+        """
+        next_id = self._meta("next_release_id")
+        if next_id is None:
+            return None
+        next_scope = self._meta("next_release_scope")
+        handover_scope = self._meta("active_scope")
+        self._set_meta("release_id", next_id)
+        self._set_meta("release_scope", next_scope)
+        self._set_meta("pre_scope", handover_scope)
+        self._set_meta("phase", "staged")
+        self._set_meta("next_release_id", None)
+        self._set_meta("next_release_scope", None)
+        self._event(
+            "promote",
+            f"release={next_id} handover_scope={handover_scope} "
+            "successor takes over",
+        )
+        return next_id
 
     def switch(self, term: int, release_id: str) -> dict:
         """最终切换：仅翻转生效作用域指针，常数行操作，不扫描登记。"""
@@ -646,6 +722,14 @@ class GatewayStore:
                 self._set_meta("release_scope", None)
                 self._set_meta("phase", None)
                 self._set_meta("pre_scope", None)
+                # 排队后继在同一事务里接棒：pre_scope 即刚恢复的旧版作用域。
+                promoted = self._promote_successor_locked()
+                if promoted is not None:
+                    self._event(
+                        "handover",
+                        f"successor {promoted} staged after rollback of "
+                        f"{release_id}",
+                    )
                 # 发布作用域行保留（惰性清理），不影响任何热路径成本。
                 self.conn.execute("COMMIT")
             except Exception:
@@ -705,6 +789,14 @@ class GatewayStore:
                 self._set_meta("release_scope", None)
                 self._set_meta("phase", None)
                 self._set_meta("pre_scope", None)
+                # 排队后继在同一事务里接棒：pre_scope 即收尾后的 active 作用域。
+                promoted = self._promote_successor_locked()
+                if promoted is not None:
+                    self._event(
+                        "handover",
+                        f"successor {promoted} staged after finalize of "
+                        f"{release_id}",
+                    )
                 self.conn.execute("COMMIT")
             except Exception:
                 self.conn.execute("ROLLBACK")
@@ -724,21 +816,9 @@ class GatewayStore:
                 "SELECT COUNT(*) FROM registrations"
             ).fetchone()[0]
             release_scope = self._meta("release_scope")
-            conflicts: list[dict] = []
-            if release_scope is not None:
-                conflicts = [
-                    {
-                        "alias": alias,
-                        "dup_count": dup_count,
-                        "sample_name": sample_name,
-                    }
-                    for alias, dup_count, sample_name in self.conn.execute(
-                        "SELECT alias, dup_count, sample_name "
-                        "FROM scope_conflicts WHERE scope=? "
-                        "ORDER BY alias LIMIT 20",
-                        (release_scope,),
-                    ).fetchall()
-                ]
+            conflicts = self._scope_conflicts(release_scope)
+            next_scope = self._meta("next_release_scope")
+            next_conflicts = self._scope_conflicts(next_scope)
             return {
                 "gateway_id": self.gateway_id,
                 "active_scope": active_scope,
@@ -751,8 +831,30 @@ class GatewayStore:
                 "release_scope": release_scope,
                 "conflicts": conflicts,
                 "conflict_count": len(conflicts),
+                # 排队后继的预备结果：前版终结前只能预备，冲突只决定切换资格。
+                "next_release_id": self._meta("next_release_id"),
+                "next_release_scope": next_scope,
+                "next_conflicts": next_conflicts,
+                "next_conflict_count": len(next_conflicts),
                 "counters": self.get_counters(),
             }
+
+    def _scope_conflicts(self, scope: str | None) -> list[dict]:
+        if scope is None:
+            return []
+        return [
+            {
+                "alias": alias,
+                "dup_count": dup_count,
+                "sample_name": sample_name,
+            }
+            for alias, dup_count, sample_name in self.conn.execute(
+                "SELECT alias, dup_count, sample_name "
+                "FROM scope_conflicts WHERE scope=? "
+                "ORDER BY alias LIMIT 20",
+                (scope,),
+            ).fetchall()
+        ]
 
     def bulk_load_fixture(self, entries: list[dict]) -> int:
         """测试夹具：在一个事务里批量灌入登记，避免性能测试的搭建开销。"""

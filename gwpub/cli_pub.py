@@ -29,6 +29,18 @@ def _print_json(obj) -> None:
 
 
 def _print_report(report: dict) -> None:
+    def print_batches(release: dict) -> None:
+        for batch in release["batches"]:
+            print(f"  批次 {batch['batch_no']}:")
+            for gw in batch["gateways"]:
+                label = STATE_LABEL.get(gw["state"], gw["state"])
+                line = f"    - {gw['gateway_id']:<14} {label}"
+                if gw["blocked_reason"]:
+                    line += f"\n        阻塞原因: {gw['blocked_reason']}"
+                if gw["last_error"]:
+                    line += f"\n        最近错误: {gw['last_error']}"
+                print(line)
+
     print(f"发布器当前纪元 term = {report['term']}")
     print(f"已登记网关 {len(report['gateways'])} 个:")
     for gw in report["gateways"]:
@@ -41,22 +53,25 @@ def _print_report(report: dict) -> None:
                   f"终态: {last['state']}")
         else:
             print("\n当前没有进行中的发布。")
-        return
-    paused = "（已暂停）" if release["paused"] else ""
-    print(
-        f"\n进行中发布 {release['id']}  规则集 {release['ruleset_id']}  "
-        f"状态 {release['state']}{paused}"
-    )
-    for batch in release["batches"]:
-        print(f"  批次 {batch['batch_no']}:")
-        for gw in batch["gateways"]:
-            label = STATE_LABEL.get(gw["state"], gw["state"])
-            line = f"    - {gw['gateway_id']:<14} {label}"
-            if gw["blocked_reason"]:
-                line += f"\n        阻塞原因: {gw['blocked_reason']}"
-            if gw["last_error"]:
-                line += f"\n        最近错误: {gw['last_error']}"
-            print(line)
+    else:
+        paused = "（已暂停）" if release["paused"] else ""
+        print(
+            f"\n进行中发布 {release['id']}  规则集 {release['ruleset_id']}  "
+            f"状态 {release['state']}{paused}"
+        )
+        print_batches(release)
+    succ = report.get("queued_successor")
+    if succ is not None:
+        paused = "（已暂停）" if succ["paused"] else ""
+        print(
+            f"\n排队后继 {succ['id']}  规则集 {succ['ruleset_id']}  "
+            f"前版 {succ['predecessor_id']}  状态 排队预备中{paused}"
+        )
+        print_batches(succ)
+        eligible = "具备" if succ["switch_eligible"] else "不具备"
+        print(f"  切换资格: {eligible}")
+        for reason in succ["ineligible_reasons"]:
+            print(f"    - {reason}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -79,6 +94,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_create = sub.add_parser("create-release", help="创建发布并划分批次")
     p_create.add_argument("--ruleset-id", required=True)
     p_create.add_argument(
+        "--batches",
+        required=True,
+        help='批次 JSON，如 [["gw-a","gw-b"],["gw-c"]]',
+    )
+
+    p_queue = sub.add_parser(
+        "queue-successor",
+        help="为进行中的发布排队一个后继发布（独立规则与批次，仅提前预备）",
+    )
+    p_queue.add_argument("--ruleset-id", required=True)
+    p_queue.add_argument(
         "--batches",
         required=True,
         help='批次 JSON，如 [["gw-a","gw-b"],["gw-c"]]',
@@ -119,6 +145,10 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "create-release":
             batches = json.loads(args.batches)
             release_id = store.create_release(args.ruleset_id, batches)
+            result = {"ok": True, "release_id": release_id}
+        elif args.cmd == "queue-successor":
+            batches = json.loads(args.batches)
+            release_id = store.queue_successor(args.ruleset_id, batches)
             result = {"ok": True, "release_id": release_id}
         elif args.cmd == "reconcile":
             result = store.reconcile()

@@ -1,0 +1,5 @@
+[
+  {"pattern": "^svc-(.+)-v\\d+$", "replacement": "\\1"},
+  {"pattern": "-(canary|stable)$", "replacement": "-prod"},
+  {"pattern": "^svc-([a-z0-9-]+)-(blue|green)$", "replacement": "\\1"}
+]
